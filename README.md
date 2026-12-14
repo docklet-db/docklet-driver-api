@@ -1,8 +1,8 @@
 # docklet-driver-api
 
-[Docklet](https://github.com/SliverKeigo/docklet-app) 数据库驱动的接口定义、DTO 模型、SQL 读写安全分类器与进程通信协议。
+[Docklet](https://github.com/docklet-db/docklet-app) 数据库驱动的接口定义、DTO 模型、SQL 读写安全分类器与进程通信协议。
 
-驱动作为独立可执行文件运行，通过 stdin / stdout 收发 JSON 行，协议实现见 `src/protocol.rs`。Rust 驱动启用 `protocol` feature 后调用 `protocol::serve` 即可接入；非 Rust 实现可参考 [docklet-ext-oracle](https://github.com/SliverKeigo/docklet-ext-oracle)。
+驱动作为独立可执行文件运行，通过 stdin / stdout 收发 JSON 行，协议实现见 `src/protocol.rs`。Rust 驱动启用 `protocol` feature 后调用 `protocol::serve` 即可接入；非 Rust 实现可参考 [docklet-ext-oracle](https://github.com/docklet-db/docklet-ext-oracle)。
 
 ## 核心能力
 
@@ -12,16 +12,16 @@
 
 ## 官方数据库驱动
 
-- Oracle：[docklet-ext-oracle](https://github.com/SliverKeigo/docklet-ext-oracle)（纯 Go `go-ora`，无需 Instant Client）
-- SQL Server：[docklet-ext-mssql](https://github.com/SliverKeigo/docklet-ext-mssql)（纯 Go `go-mssqldb`，无需 ODBC / FreeTDS）
-- PostgreSQL：[docklet-ext-postgres](https://github.com/SliverKeigo/docklet-ext-postgres)（纯 Rust，无需 `libpq`）
-- MySQL / MariaDB：[docklet-ext-mysql](https://github.com/SliverKeigo/docklet-ext-mysql)（纯 Rust `rustls`，无需 `libmysqlclient`）
-- SQLite：[docklet-ext-sqlite](https://github.com/SliverKeigo/docklet-ext-sqlite)（纯 Rust，内置 SQLite 3）
+- Oracle：[docklet-ext-oracle](https://github.com/docklet-db/docklet-ext-oracle)（纯 Go `go-ora`，无需 Instant Client）
+- SQL Server：[docklet-ext-mssql](https://github.com/docklet-db/docklet-ext-mssql)（纯 Go `go-mssqldb`，无需 ODBC / FreeTDS）
+- PostgreSQL：[docklet-ext-postgres](https://github.com/docklet-db/docklet-ext-postgres)（纯 Rust，无需 `libpq`）
+- MySQL / MariaDB：[docklet-ext-mysql](https://github.com/docklet-db/docklet-ext-mysql)（纯 Rust `rustls`，无需 `libmysqlclient`）
+- SQLite：[docklet-ext-sqlite](https://github.com/docklet-db/docklet-ext-sqlite)（纯 Rust，内置 SQLite 3）
 
 ## 使用与测试
 
 ```toml
-docklet-driver-api = { git = "https://github.com/SliverKeigo/docklet-driver-api", tag = "v0.1.5", features = ["protocol"] }
+docklet-driver-api = { git = "https://github.com/docklet-db/docklet-driver-api", tag = "v0.1.5", features = ["protocol"] }
 ```
 
 ```sh
