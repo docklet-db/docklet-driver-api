@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_executor::block_on;
@@ -23,6 +24,7 @@ use crate::{
 
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 const MAX_WORKERS: usize = 64;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 fn internal(msg: impl Into<String>) -> DatabaseError { DatabaseError::Internal { message: msg.into() } }
@@ -134,7 +136,7 @@ fn handle_frame(d: &dyn DatabaseDriver, ver: &str, id: u64, call: Call) -> Vec<u
     }
 }
 
-fn read_frame<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<bool> {
+fn read_frame_with_limit<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>, max_bytes: usize) -> io::Result<bool> {
     buf.clear();
     let (mut total, mut oversized) = (0usize, false);
     loop {
@@ -145,12 +147,16 @@ fn read_frame<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<bool>
         let nl = avail.iter().position(|&b| b == b'\n');
         let take = nl.map_or(avail.len(), |p| p + 1);
         total += take;
-        if total > MAX_FRAME_BYTES { oversized = true; buf.clear(); } else { buf.extend_from_slice(&avail[..take]); }
+        if total > max_bytes { oversized = true; buf.clear(); } else { buf.extend_from_slice(&avail[..take]); }
         reader.consume(take);
         if nl.is_some() {
             return if oversized { Err(io::Error::new(io::ErrorKind::InvalidData, "IPC frame exceeds 128 MiB limit")) } else { Ok(true) };
         }
     }
+}
+
+fn read_frame<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<bool> {
+    read_frame_with_limit(reader, buf, MAX_FRAME_BYTES)
 }
 
 fn extract_id(bytes: &[u8]) -> u64 {
@@ -247,16 +253,25 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(mut reader: impl BufRead + Send + 'static, writer: impl Write + Send + 'static, child: Option<Child>) -> Self {
+    pub fn new(reader: impl BufRead + Send + 'static, writer: impl Write + Send + 'static, child: Option<Child>) -> Self {
+        Self::with_max_frame(reader, writer, child, MAX_FRAME_BYTES)
+    }
+
+    fn with_max_frame(
+        mut reader: impl BufRead + Send + 'static,
+        writer: impl Write + Send + 'static,
+        child: Option<Child>,
+        max_frame_bytes: usize,
+    ) -> Self {
         let pending: Arc<Mutex<HashMap<u64, mpsc::Sender<WireResponse>>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (p_ref, a_ref) = (pending.clone(), alive.clone());
         thread::spawn(move || {
             let mut buf = Vec::with_capacity(64 * 1024);
             loop {
-                match read_frame(&mut reader, &mut buf) {
+                match read_frame_with_limit(&mut reader, &mut buf, max_frame_bytes) {
                     Ok(false) => break,
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                    // Break on InvalidData (oversized frame) and any I/O error so pending callers wake immediately instead of deadlocking.
                     Err(_) => break,
                     Ok(true) if buf.iter().all(|b| b.is_ascii_whitespace()) => continue,
                     Ok(true) => {}
@@ -266,8 +281,12 @@ impl Link {
                     ok: None,
                     error: Some(internal(format!("malformed driver response: {e}"))),
                 });
-                if resp.id != 0 {
-                    if let Some(ch) = lock(&p_ref).remove(&resp.id) { let _ = ch.send(resp); }
+                // A response without a valid request id cannot be routed; tear down the link so waiters fail cleanly.
+                if resp.id == 0 {
+                    break;
+                }
+                if let Some(ch) = lock(&p_ref).remove(&resp.id) {
+                    let _ = ch.send(resp);
                 }
                 if buf.capacity() > 1024 * 1024 { buf.clear(); buf.shrink_to(64 * 1024); }
             }
@@ -286,7 +305,7 @@ impl Link {
 
     pub fn is_alive(&self) -> bool { self.alive.load(Ordering::SeqCst) }
 
-    fn call_raw(&self, call: Call) -> Result<Option<Box<RawValue>>, DatabaseError> {
+    fn call_raw(&self, call: Call, timeout: Option<Duration>) -> Result<Option<Box<RawValue>>, DatabaseError> {
         let gone = || internal("驱动进程已退出");
         let (id, has_pw) = (self.next.fetch_add(1, Ordering::SeqCst), call.has_password());
         let (send, recv) = mpsc::channel();
@@ -297,26 +316,44 @@ impl Link {
         let ok = lock(&self.writer).as_mut().is_some_and(|w| w.write_all(&buf).and_then(|_| w.flush()).is_ok());
         if has_pw { zeroize_bytes(&mut buf); }
         if !ok { lock(&self.pending).remove(&id); return Err(gone()); }
-        let resp = recv.recv().map_err(|_| gone())?;
+        let resp = match timeout {
+            Some(dur) => recv.recv_timeout(dur).map_err(|e| {
+                lock(&self.pending).remove(&id);
+                match e {
+                    mpsc::RecvTimeoutError::Timeout => internal("驱动响应超时"),
+                    mpsc::RecvTimeoutError::Disconnected => gone(),
+                }
+            })?,
+            None => recv.recv().map_err(|_| gone())?,
+        };
         resp.error.map_or(Ok(resp.ok), Err)
     }
 
     pub fn call_typed<T: for<'de> Deserialize<'de>>(&self, call: Call) -> Result<T, DatabaseError> {
-        let raw = self.call_raw(call)?;
+        let raw = self.call_raw(call, None)?;
+        serde_json::from_str(raw.as_deref().map(RawValue::get).unwrap_or("null")).map_err(|e| internal(format!("driver reply: {e}")))
+    }
+
+    pub fn call_typed_timeout<T: for<'de> Deserialize<'de>>(&self, call: Call, timeout: Duration) -> Result<T, DatabaseError> {
+        let raw = self.call_raw(call, Some(timeout))?;
         serde_json::from_str(raw.as_deref().map(RawValue::get).unwrap_or("null")).map_err(|e| internal(format!("driver reply: {e}")))
     }
 
     pub fn call(&self, call: Call) -> Result<Json, DatabaseError> { self.call_typed(call) }
+
+    pub fn call_timeout(&self, call: Call, timeout: Duration) -> Result<Json, DatabaseError> { self.call_typed_timeout(call, timeout) }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         if let Ok(mut w) = self.writer.lock() { *w = None; }
         if let Some(child) = &self.child {
             let mut c = lock(child);
             if matches!(c.try_wait(), Ok(None)) { let _ = c.kill(); }
             let _ = c.wait();
         }
+        lock(&self.pending).clear();
     }
 }
 
@@ -324,20 +361,28 @@ pub struct RemoteDriver {
     kind: DatabaseKind,
     connect: Box<dyn Fn() -> io::Result<Link> + Send + Sync>,
     link: Mutex<Option<(Arc<Link>, Hello)>>,
+    hello_timeout: Duration,
 }
 
 impl RemoteDriver {
     pub fn new(kind: DatabaseKind, connect: impl Fn() -> io::Result<Link> + Send + Sync + 'static) -> Self {
-        Self { kind, connect: Box::new(connect), link: Mutex::new(None) }
+        Self { kind, connect: Box::new(connect), link: Mutex::new(None), hello_timeout: HELLO_TIMEOUT }
     }
     pub fn process(kind: DatabaseKind, command: impl Fn() -> Command + Send + Sync + 'static) -> Self {
         Self::new(kind, move || Link::spawn(command()))
+    }
+    #[cfg(test)]
+    fn with_hello_timeout(mut self, timeout: Duration) -> Self {
+        self.hello_timeout = timeout;
+        self
     }
     fn link_and_hello(&self) -> Result<(Arc<Link>, Hello), DatabaseError> {
         let mut slot = lock(&self.link);
         if let Some(pair) = slot.as_ref().filter(|(l, _)| l.is_alive()) { return Ok(pair.clone()); }
         let link = Arc::new((self.connect)().map_err(|e| internal(format!("无法启动驱动：{e}")))?);
-        let hello: Hello = link.call_typed(Call::Hello).map_err(|e| internal(format!("驱动握手失败：{e}")))?;
+        let hello: Hello = link
+            .call_typed_timeout(Call::Hello, self.hello_timeout)
+            .map_err(|e| internal(format!("驱动握手失败：{e}")))?;
         if hello.kind != self.kind { return Err(internal(format!("驱动报告的类型是 {:?}，不是 {:?}", hello.kind, self.kind))); }
         if !api_compatible(API_VERSION, &hello.api_version) { return Err(internal(format!("驱动接口版本 {} 与应用的 {API_VERSION} 不兼容", hello.api_version))); }
         *slot = Some((link.clone(), hello.clone()));
@@ -466,5 +511,78 @@ mod tests {
         });
         assert!(matches!(link.call_typed::<()>(Call::Check), Err(DatabaseError::Internal { .. })));
         let _ = t.join();
+    }
+
+    #[test]
+    fn oversized_frame_wakes_caller_instead_of_deadlocking() {
+        let (to_r, mut to_w) = pipe().unwrap();
+        let (_from_r, from_w) = pipe().unwrap();
+        // Keep the pipe open after sending an oversized frame; previously `continue` caused an infinite hang.
+        let link = Link::with_max_frame(BufReader::new(to_r), from_w, None, 64);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let mut oversized = vec![b'x'; 128];
+            oversized.push(b'\n');
+            let _ = to_w.write_all(&oversized);
+            let _ = to_w.flush();
+            // Hold write end open briefly so only breaking out of the reader loop can wake the caller.
+            thread::sleep(Duration::from_millis(300));
+            drop(to_w);
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(link.call_typed::<()>(Call::Check), Err(DatabaseError::Internal { .. })));
+        assert!(started.elapsed() < Duration::from_millis(250), "caller must wake before pipe closes");
+        assert!(!link.is_alive());
+        let _ = t.join();
+    }
+
+    #[test]
+    fn unparseable_response_without_id_wakes_caller_instead_of_deadlocking() {
+        let (to_r, mut to_w) = pipe().unwrap();
+        let (_from_r, from_w) = pipe().unwrap();
+        let link = Link::new(BufReader::new(to_r), from_w, None);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let _ = to_w.write_all(b"not-valid-json-without-id\n");
+            let _ = to_w.flush();
+            // Hold write end open so only breaking on `resp.id == 0` wakes the caller.
+            thread::sleep(Duration::from_millis(300));
+            drop(to_w);
+        });
+        let started = std::time::Instant::now();
+        assert!(matches!(link.call_typed::<()>(Call::Check), Err(DatabaseError::Internal { .. })));
+        assert!(started.elapsed() < Duration::from_millis(250), "caller must wake before pipe closes");
+        assert!(!link.is_alive());
+        let _ = t.join();
+    }
+
+    #[test]
+    fn hello_timeout_fails_cleanly_and_drops_link() {
+        use std::io::Read;
+        let (req_r_holder, req_r_tx) = mpsc::channel();
+        let (_resp_keep_tx, resp_keep_rx) = mpsc::channel();
+        let driver = RemoteDriver::new(DatabaseKind::Oracle, move || {
+            let (req_r, req_w) = pipe()?;
+            let (resp_r, resp_w) = pipe()?;
+            let _ = req_r_holder.send(req_r);
+            // Keep resp_w alive on a channel so the remote side hangs silently without EOF.
+            let _ = _resp_keep_tx.send(resp_w);
+            Ok(Link::new(BufReader::new(resp_r), req_w, None))
+        })
+        .with_hello_timeout(Duration::from_millis(80));
+
+        let started = std::time::Instant::now();
+        let err = driver.hello().unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(err, DatabaseError::Internal { .. }));
+        assert!(err.to_string().contains("超时"), "unexpected error: {err}");
+        assert!(elapsed >= Duration::from_millis(60) && elapsed < Duration::from_secs(2));
+
+        // Dropping the timed-out Link must close the writer pipe so the remote side observes EOF.
+        let mut req_r = req_r_tx.recv().unwrap();
+        let mut drained = Vec::new();
+        req_r.read_to_end(&mut drained).unwrap();
+        assert!(!drained.is_empty());
+        drop(resp_keep_rx);
     }
 }
