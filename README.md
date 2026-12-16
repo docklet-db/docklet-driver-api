@@ -17,11 +17,12 @@
 - PostgreSQL：[docklet-ext-postgres](https://github.com/docklet-db/docklet-ext-postgres)（纯 Rust，无需 `libpq`）
 - MySQL / MariaDB：[docklet-ext-mysql](https://github.com/docklet-db/docklet-ext-mysql)（纯 Rust `rustls`，无需 `libmysqlclient`）
 - SQLite：[docklet-ext-sqlite](https://github.com/docklet-db/docklet-ext-sqlite)（纯 Rust，内置 SQLite 3）
+- Redis：[docklet-ext-redis](https://github.com/docklet-db/docklet-ext-redis)（纯 Rust RESP2/RESP3 + TLS，支持 ACL 与键浏览）
 
 ## 使用与测试
 
 ```toml
-docklet-driver-api = { git = "https://github.com/docklet-db/docklet-driver-api", tag = "v0.1.5", features = ["protocol"] }
+docklet-driver-api = { git = "https://github.com/docklet-db/docklet-driver-api", tag = "v0.1.7", features = ["protocol"] }
 ```
 
 ```sh

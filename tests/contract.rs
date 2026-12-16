@@ -132,3 +132,40 @@ fn mssql_config_roundtrips_with_kind_tag() {
     let back: ConnectionConfig = serde_json::from_value(json).unwrap();
     assert_eq!(back, config);
 }
+
+#[test]
+fn redis_config_roundtrips_and_defaults_db_zero() {
+    let minimal: ConnectionConfig = serde_json::from_str(
+        r#"{"kind":"redis","host":"127.0.0.1","port":6379}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        minimal,
+        ConnectionConfig::Redis {
+            host: "127.0.0.1".into(),
+            port: 6379,
+            database: 0,
+            user: None,
+            ssl_mode: None,
+        }
+    );
+    assert_eq!(minimal.kind(), DatabaseKind::Redis);
+
+    let full = ConnectionConfig::Redis {
+        host: "cache.local".into(),
+        port: 6380,
+        database: 3,
+        user: Some("ops".into()),
+        ssl_mode: Some(docklet_driver_api::SslMode::Require),
+    };
+    let json = serde_json::to_value(&full).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "kind": "redis", "host": "cache.local", "port": 6380,
+            "database": 3, "user": "ops", "sslMode": "require"
+        })
+    );
+    let back: ConnectionConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(back, full);
+}
