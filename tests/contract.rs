@@ -169,3 +169,48 @@ fn redis_config_roundtrips_and_defaults_db_zero() {
     let back: ConnectionConfig = serde_json::from_value(json).unwrap();
     assert_eq!(back, full);
 }
+
+#[test]
+fn mongodb_config_roundtrips_with_defaults_and_srv() {
+    let minimal: ConnectionConfig = serde_json::from_str(
+        r#"{"kind":"mongodb","host":"127.0.0.1"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        minimal,
+        ConnectionConfig::Mongodb {
+            host: "127.0.0.1".into(),
+            port: 27017,
+            database: None,
+            auth_source: None,
+            user: None,
+            ssl_mode: None,
+            srv: false,
+            direct_connection: false,
+        }
+    );
+    assert_eq!(minimal.kind(), DatabaseKind::Mongodb);
+
+    let full = ConnectionConfig::Mongodb {
+        host: "cluster0.example.net".into(),
+        port: 27017,
+        database: Some("app".into()),
+        auth_source: Some("admin".into()),
+        user: Some("ops".into()),
+        ssl_mode: Some(docklet_driver_api::SslMode::Require),
+        srv: true,
+        direct_connection: true,
+    };
+    let json = serde_json::to_value(&full).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "kind": "mongodb", "host": "cluster0.example.net", "port": 27017,
+            "database": "app", "authSource": "admin", "user": "ops",
+            "sslMode": "require", "srv": true, "directConnection": true
+        })
+    );
+    let back: ConnectionConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(back, full);
+    assert!(docklet_driver_api::api_compatible("0.1.8", "0.1.7"));
+}

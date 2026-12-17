@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum DatabaseKind { Sqlite, Postgres, Mysql, Oracle, Mssql, Redis }
+pub enum DatabaseKind { Sqlite, Postgres, Mysql, Oracle, Mssql, Redis, Mongodb }
+
+fn default_mongo_port() -> u16 { 27017 }
+fn is_false(b: &bool) -> bool { !*b }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -81,6 +84,24 @@ pub enum ConnectionConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssl_mode: Option<SslMode>,
     },
+    #[serde(rename_all = "camelCase")]
+    Mongodb {
+        host: String,
+        #[serde(default = "default_mongo_port")]
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssl_mode: Option<SslMode>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        srv: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        direct_connection: bool,
+    },
 }
 
 impl ConnectionConfig {
@@ -92,6 +113,7 @@ impl ConnectionConfig {
             Self::Oracle { .. } => DatabaseKind::Oracle,
             Self::Mssql { .. } => DatabaseKind::Mssql,
             Self::Redis { .. } => DatabaseKind::Redis,
+            Self::Mongodb { .. } => DatabaseKind::Mongodb,
         }
     }
 }
